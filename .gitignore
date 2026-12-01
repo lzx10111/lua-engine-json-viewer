@@ -1,0 +1,9 @@
+# Local editor / LuaLS config
+.luarc.json
+.vscode/
+
+# Test dependencies
+
+# OS files
+.DS_Store
+Thumbs.db
