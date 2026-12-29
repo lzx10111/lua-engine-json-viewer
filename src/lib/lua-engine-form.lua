@@ -173,11 +173,13 @@ end)()
 local FormManager = (function()
 local FormUtils = FormUtils
 
----@class FormManager
+---@class FormManager<T>
 ---@field form userdata|table
 ---@field components table<string, userdata|table>
+---@field states table<string, any> Isolated per-instance state store for custom form data.
 ---@field hasParent? boolean
 ---@field events? table
+---@field actions T
 ---@field defaults? table|function
 ---@field onMainClose? function
 ---@field onReady? fun(self: FormManager) Optional lifecycle hook invoked automatically by `FormFactory:start()` after all forms are built and before the main form is displayed.
@@ -199,16 +201,20 @@ function FormManager:new(ceForm, o)
     return o
 end
 
---- Initializes component mapping, auto-bound events, default values, and close behavior for the form.
+--- Initializes component mapping, auto-bound events, public actions, default values, and close behavior for the form.
 ---@param ceForm userdata|table The Cheat Engine Form instance
 function FormManager:init(ceForm)
     self.form = ceForm
     self.components = {}
+    self.states = {}
+    ---@diagnostic disable-next-line: missing-fields
+    self.actions = {}
 
     self:mapComponents()
 
     if self.events then
         self:bindEvents(self.events)
+        self:registerActions(self.events)
     end
 
     if self.defaults then
@@ -224,7 +230,7 @@ function FormManager:mapComponents()
 end
 
 --- Automatically binds methods following the `on<ComponentName><Event>` naming convention
---- to matching components or the form itself, and registers any other functions as custom methods on FormManager.
+--- to matching child components or the form itself.
 ---@param eventHandler table Table or handler class containing event callback functions
 function FormManager:bindEvents(eventHandler)
     if type(eventHandler) ~= "table" then
@@ -234,7 +240,6 @@ function FormManager:bindEvents(eventHandler)
     for methodName, fn in pairs(eventHandler) do
         if type(fn) == "function" then
             local compName, ceEventName, rawCompName = FormUtils.parseEventMethodName(methodName)
-            local boundToComponent = false
 
             if compName and ceEventName then
                 local target = self.components[compName] or self.components[rawCompName]
@@ -247,18 +252,26 @@ function FormManager:bindEvents(eventHandler)
                     target[ceEventName] = function(...)
                         return fn(eventHandler, self, ...)
                     end
-                    boundToComponent = true
                 end
             end
+        end
+    end
+end
 
-            if not boundToComponent then
-                if self[methodName] ~= nil then
-                    error(string.format("[lua-engine-form] FormManager:bindEvents() failed: custom method '%s' collides with an existing FormManager property.", methodName), 2)
-                end
+--- Extracts public action methods from `eventHandler` into `self.actions`,
+--- filtering out component event handlers (`on<ComponentName><Event>`) and lifecycle hooks (`onReady`).
+---@param eventHandler table Table or handler class containing event and action functions
+function FormManager:registerActions(eventHandler)
+    if type(eventHandler) ~= "table" then
+        error("[lua-engine-form] FormManager:registerActions() failed: 'eventHandler' must be a table.", 2)
+    end
 
-                self[methodName] = function(fmInstance, ...)
-                    return fn(eventHandler, fmInstance, ...)
-                end
+    for methodName, fn in pairs(eventHandler) do
+        local isEventOrLifecycle = type(methodName) == "string" and methodName:match("^on%u") ~= nil
+
+        if type(fn) == "function" and not isEventOrLifecycle then
+            self.actions[methodName] = function(_, ...)
+                return fn(eventHandler, self, ...)
             end
         end
     end
@@ -364,14 +377,14 @@ return FormManager
 end)()
 
 local FormFactory = (function()
+local FormUtils = FormUtils
+
 ---@class FormFactory
 ---@field fms FormManager[]
----@field pendingCreators { creator: FormCreator, parentName?: string, container?: string }[]
----@field isBuilt boolean
+---@field pendingParents { creator: FormCreator, fm: FormManager, parentName: string, container?: string }[]
 local FormFactory = {
     fms = {},
-    pendingCreators = {},
-    isBuilt = false
+    pendingParents = {}
 }
 FormFactory.__index = FormFactory
 
@@ -387,6 +400,49 @@ function FormFactory:add(fm)
     end
 
     table.insert(self.fms, fm)
+end
+
+--- Queues a child FormManager to be attached to its parent form (and optional container) when `start()` runs,
+--- or attaches it immediately if the parent form is already registered.
+---@param creator FormCreator
+---@param fm FormManager
+---@param parentName string
+---@param container? string
+function FormFactory:queueParent(creator, fm, parentName, container)
+    local parentFM = self:getByName(parentName)
+    if parentFM then
+        FormUtils.attachToParent(fm.form, parentFM.form)
+        if container then
+            creator:_embedInContainer(fm, parentName, container)
+        end
+        return
+    end
+
+    table.insert(self.pendingParents, {
+        creator = creator,
+        fm = fm,
+        parentName = parentName,
+        container = container
+    })
+end
+
+--- Resolves all pending parent-child attachments queued prior to `start()`.
+function FormFactory:resolveParents()
+    for _, link in ipairs(self.pendingParents) do
+        local parentFM = self:getByName(link.parentName)
+        if not parentFM then
+            error(
+                "[lua-engine-form] FormFactory:resolveParents() failed: Parent form '" ..
+                link.parentName .. "' not found in FormFactory.", 2)
+        end
+
+        FormUtils.attachToParent(link.fm.form, parentFM.form)
+        if link.container then
+            link.creator:_embedInContainer(link.fm, link.parentName, link.container)
+        end
+    end
+
+    self.pendingParents = {}
 end
 
 --- Retrieves the single main FormManager (the one without a parent form).
@@ -429,59 +485,15 @@ function FormFactory:getByName(name)
     return nil
 end
 
---- Resets all registered managers, pending creators, and build state.
+--- Resets all registered managers and pending parent links.
 function FormFactory:clear()
     self.fms = {}
-    self.pendingCreators = {}
-    self.isBuilt = false
+    self.pendingParents = {}
 end
 
---- Queues a FormCreator for deferred instantiation, or builds it immediately if `buildAll()` has already run.
----@param creator FormCreator The FormCreator subclass instance
----@param parentName? string Optional Name of the parent form
----@return FormManager|nil # Returns the FormManager immediately if already built, otherwise nil
-function FormFactory:registerCreator(creator, parentName, container)
-    if self.isBuilt then
-        return creator:_buildNow(parentName)
-    end
-
-    table.insert(self.pendingCreators, {
-        creator = creator,
-        parentName = parentName,
-        container = container
-    })
-end
-
---- Instantiates all queued FormCreators in dependency order (main forms first, then child forms).
-function FormFactory:buildAll()
-    for _, item in ipairs(self.pendingCreators) do
-        if not item.parentName then
-            item.creator:_buildNow(nil, nil)
-        end
-    end
-
-    for _, item in ipairs(self.pendingCreators) do
-        if item.parentName then
-            item.creator:_buildNow(item.parentName, item.container)
-        end
-    end
-
-    self.pendingCreators = {}
-    self.isBuilt = true
-end
-
---- Builds all pending forms if not yet built, triggers lifecycle `onReady` hooks,
---- locates the main form, and displays it.
+--- Resolves any pending parent-child attachments, locates the main form, and displays it.
 function FormFactory:start()
-    if not self.isBuilt then
-        self:buildAll()
-
-        for _, fm in pairs(self.fms) do
-            if type(fm.onReady) == "function" then
-                fm:onReady()
-            end
-        end
-    end
+    self:resolveParents()
 
     local mainFM = self:getMainForm()
     mainFM:show()
@@ -495,7 +507,7 @@ local FormFactory = FormFactory
 local FormManager = FormManager
 local FormUtils = FormUtils
 
----@class FormCreator
+---@class FormCreator<T>
 local FormCreator = {}
 FormCreator.__index = FormCreator
 
@@ -524,9 +536,11 @@ function FormCreator:config()
     return {}
 end
 
---- Queues this creator in FormFactory for lazy instantiation in proper parent-child dependency order.
+--- Instantiates the form immediately, wraps it in a FormManager, triggers its internal `onReady` hook,
+--- and queues parent-child attachment if a parent form is specified.
 ---@param defaultParentName? string Optional fallback parent form Name used if `config().parent` is not defined.
 ---@param defaultContainer? string Optional fallback container component Name inside the parent form where this form will be embedded.
+---@return FormManager<T> # The initialized FormManager instance wrapping the created form
 function FormCreator:init(defaultParentName, defaultContainer)
     local cfg = self:config() or {}
     local resolvedParent = cfg.parent ~= nil and cfg.parent or defaultParentName
@@ -545,25 +559,6 @@ function FormCreator:init(defaultParentName, defaultContainer)
         end
     end
 
-    FormFactory:registerCreator(self, resolvedParent, resolvedContainer)
-end
-
---- Instantiates the form, attaches it to its parent if applicable, wraps it in a FormManager, and registers it in FormFactory.
---- Intended for internal use by FormFactory.
----@param parentName? string Optional Name of the parent form already registered in FormFactory
----@return FormManager # The initialized FormManager instance wrapping the created form
-function FormCreator:_buildNow(parentName, containerName)
-    local cfg = self:config() or {}
-    local parentForm = nil
-
-    if parentName then
-        local parentFM = FormFactory:getByName(parentName)
-        if not parentFM then
-            error("[lua-engine-form] FormCreator:_buildNow() failed: Parent form '" .. parentName .. "' not found in FormFactory.", 2)
-        end
-        parentForm = parentFM.form
-    end
-
     ---@type any
     local form = self:build()
 
@@ -571,13 +566,10 @@ function FormCreator:_buildNow(parentName, containerName)
         error("[lua-engine-form] FormCreator:build() must return a valid Cheat Engine Form.", 2)
     end
 
-    if parentForm then
-        FormUtils.attachToParent(form, parentForm)
-    else
+    local isChild = (resolvedParent ~= nil)
+    if not isChild then
         form.Position = cfg.position or "poScreenCenter"
     end
-
-    local isChild = (parentForm ~= nil)
 
     local fm = FormManager:new(form, {
         hasParent = isChild,
@@ -590,8 +582,12 @@ function FormCreator:_buildNow(parentName, containerName)
 
     FormFactory:add(fm)
 
-    if containerName and parentName then
-        self:_embedInContainer(fm, parentName, containerName)
+    if resolvedParent then
+        FormFactory:queueParent(self, fm, resolvedParent, resolvedContainer)
+    end
+
+    if type(fm.events) == "table" and type(fm.events.onReady) == "function" then
+        fm.events.onReady(fm.events, fm)
     end
 
     return fm
@@ -635,6 +631,13 @@ local FormBundler = (function()
 
 ---@class FormBundler
 local FormBundler = {}
+
+local function getProjectFolderName(fallback)
+    local p = io.popen("cd")
+    local cwd = p and p:read("*l") or ""
+    if p then p:close() end
+    return cwd:match("([^/\\]+)$") or fallback
+end
 
 --- Extracts the last segment of a module name (e.g., "src.lib.Json" -> "Json")
 ---@param modName string
@@ -702,6 +705,89 @@ local function isFormCreatorFile(content)
     return content:match("setmetatable%s*%(%s*{.-}%s*,%s*{%s*__index%s*=%s*[%w%._]*FormCreator%s*}%s*%)") ~= nil
 end
 
+--- Extracts the form's `.Name` property and public action signatures from a Creator and its linked Events file.
+---@param rootMod table
+---@param orderedModules table[]
+---@return { shortKey: string, formName: string, actions: { name: string, params: string, ret: string, doc: string }[] }
+local function inspectFormMetadata(rootMod, orderedModules)
+    -- 1. Extract form Name (e.g., `frmConsole.Name = "frmConsole"`)
+    local formName = rootMod.content:match('%.Name%s*=%s*["\']([^"\']+)["\']')
+    local shortKey = rootMod.shortName:gsub("Creator$", "")
+    if not formName then
+        formName = "frm" .. shortKey
+    end
+
+    -- 2. Locate the required Events module for this Creator
+    local actions = {}
+    local eventsReqName = rootMod.content:match('require%s*%(?%s*["\']([^"\']+Events)["\']%s*%)?')
+    if eventsReqName then
+        local shortEventsName = eventsReqName:match("([^%.\\/]+)$") or eventsReqName
+        for _, mod in ipairs(orderedModules) do
+            if mod.shortName == shortEventsName then
+                local lines = {}
+                for line in (mod.content .. "\n"):gmatch("(.-)\r?\n") do
+                    lines[#lines + 1] = line
+                end
+
+                for idx, line in ipairs(lines) do
+                    local fnName, rawParams = line:match("^%s*function%s+[%w_]+:([%w_]+)%s*%(([^)]*)%)")
+                    if fnName and not fnName:match("^on%u") then
+                        -- Strip the first `fm` parameter
+                        local cleanParams = rawParams:gsub("^%s*[%w_]+%s*,?%s*", "")
+
+                        -- Extract @param types (preserving optional `?`), @return type, and clean description comments
+                        local paramTypes = {}
+                        local paramOptional = {}
+                        local returnType = "any"
+                        local docLines = {}
+                        local back = idx - 1
+                        while back >= 1 and lines[back]:match("^%s*%-%-%-") do
+                            local comment = lines[back]:gsub("^%s*%-%-%-%s*", "")
+                            local pNameRaw, pType = comment:match("^@param%s+([%w_]+%??)%s+(.+)")
+                            local rType = comment:match("^@return%s+([^%s#]+)")
+                            if pNameRaw then
+                                local isOpt = pNameRaw:sub(-1) == "?"
+                                local pName = pNameRaw:gsub("%?$", "")
+                                if pName ~= "fm" then
+                                    paramTypes[pName] = pType:match("^([^%s]+)") or "any"
+                                    paramOptional[pName] = isOpt
+                                end
+                            elseif rType then
+                                returnType = rType
+                            else
+                                table.insert(docLines, 1, comment)
+                            end
+                            back = back - 1
+                        end
+
+                        -- Attach extracted types and optional markers to each parameter (e.g., `rootLabel?: string`)
+                        local typedParams = {}
+                        for param in cleanParams:gmatch("[^,%s]+") do
+                            local pType = paramTypes[param] or "any"
+                            local optMark = paramOptional[param] and "?" or ""
+                            typedParams[#typedParams + 1] = param .. optMark .. ": " .. pType
+                        end
+
+                        actions[#actions + 1] = {
+                            name = fnName,
+                            params = table.concat(typedParams, ", "),
+                            ret = returnType,
+                            doc = table.concat(docLines, " ")
+                        }
+                    end
+                end
+                break
+            end
+        end
+    end
+
+    return {
+        shortKey = shortKey,
+        formName = formName,
+        actions = actions
+    }
+end
+
 --- Internal helper to generate the final single-file bundle from a list of root creator paths
 ---@param entryPaths string[]
 ---@param bundleBaseName string
@@ -739,7 +825,8 @@ local function buildBundle(entryPaths, bundleBaseName, outputDir)
                 if depPath then
                     collectDependencies(depPath, reqShortName, false)
                 else
-                    error(string.format("[FormBundler] Could not find '%s.lua' anywhere in project (required in '%s')", reqShortName, filePath))
+                    error(string.format("[FormBundler] Could not find '%s.lua' anywhere in project (required in '%s')",
+                        reqShortName, filePath))
                 end
             end
         end
@@ -763,8 +850,14 @@ local function buildBundle(entryPaths, bundleBaseName, outputDir)
         collectDependencies(normalizedPath, getBaseName(normalizedPath), true)
     end
 
-    local outputFile = outputDir .. "/" .. bundleBaseName .. "_bundle.lua"
-    os.execute('mkdir "' .. outputDir .. '" 2>nul')
+    local projectFolder = getProjectFolderName(bundleBaseName)
+    local outputFile = outputDir .. "/" .. projectFolder .. ".lua"
+    local isWindows = package.config:sub(1, 1) == "\\"
+    if isWindows then
+        os.execute('mkdir "' .. outputDir:gsub("/", "\\") .. '" 2>nul')
+    else
+        os.execute('mkdir -p "' .. outputDir .. '" 2>/dev/null')
+    end
 
     local out = assert(io.open(outputFile, "w"))
 
@@ -789,40 +882,69 @@ local function buildBundle(entryPaths, bundleBaseName, outputDir)
         return code
     end
 
-    -- Single creator mode: wrap dependencies and leave root creator as the direct return
-    if #rootModules == 1 then
-        for i = 1, #orderedModules - 1 do
-            local mod = orderedModules[i]
-            local processedCode = rewriteRequires(mod.content, i)
-
-            out:write(string.format("local %s = (function()\n", mod.varName))
-            out:write(processedCode)
-            out:write("\nend)()\n\n")
-        end
-
-        local rootMod = orderedModules[#orderedModules]
-        local rootCode = rewriteRequires(rootMod.content, #orderedModules)
-
-        out:write("-- Root FormCreator Class\n")
-        out:write(rootCode)
-    else
-        -- Multi-creator directory mode: wrap all modules in IIFEs and export a table of creators
-        for i, mod in ipairs(orderedModules) do
-            local processedCode = rewriteRequires(mod.content, i)
-
-            out:write(string.format("local %s = (function()\n", mod.varName))
-            out:write(processedCode)
-            out:write("\nend)()\n\n")
-        end
-
-        out:write("-- Exported FormCreator Classes\n")
-        out:write("return {\n")
-        for idx, rootMod in ipairs(rootModules) do
-            local comma = (idx < #rootModules) and "," or ""
-            out:write(string.format("    %s = %s%s\n", rootMod.shortName, rootMod.varName, comma))
-        end
-        out:write("}\n")
+    -- Collect metadata for all root FormCreators
+    local formsMeta = {}
+    for _, rootMod in ipairs(rootModules) do
+        formsMeta[#formsMeta + 1] = inspectFormMetadata(rootMod, orderedModules)
     end
+
+    -- Detect the root project folder name automatically (e.g., "lua-engine-console" -> "lua_engine_console")
+    local projectFolder = getProjectFolderName(bundleBaseName)
+    local prefix = projectFolder:gsub("[^%w_]", "_")
+
+    -- Write LuaLS definitions for Names and typed Actions per FormCreator
+    out:write(string.format("---@class %sNames\n", prefix))
+    for _, meta in ipairs(formsMeta) do
+        out:write(string.format("---@field %s string # Target form Name: %q\n", meta.shortKey, meta.formName))
+    end
+    out:write("\n")
+
+    local actionClassByShortKey = {}
+    for _, meta in ipairs(formsMeta) do
+        local actionClass = prefix .. "_" .. meta.shortKey .. "Actions"
+        actionClassByShortKey[meta.shortKey] = actionClass
+
+        out:write(string.format("---@class %s\n", actionClass))
+        for _, act in ipairs(meta.actions) do
+            local paramList = (act.params ~= "") and (", " .. act.params) or ""
+            local desc = (act.doc ~= "") and (" " .. act.doc) or ""
+            out:write(string.format("---@field %s fun(self: %s%s): %s%s\n", act.name, actionClass, paramList,
+                act.ret or "any", desc))
+        end
+        out:write("\n")
+    end
+
+    -- Silence duplicate field/class warnings when source files and the generated bundle coexist in the same workspace
+    out:write("---@diagnostic disable: duplicate-set-field, duplicate-doc-field\n\n")
+
+    -- Wrap all modules in isolated IIFEs
+    for i, mod in ipairs(orderedModules) do
+        local processedCode = rewriteRequires(mod.content, i)
+        out:write(string.format("local %s = (function()\n", mod.varName))
+        out:write(processedCode)
+        out:write("\nend)()\n\n")
+    end
+
+    -- Export unified table with Names and strictly typed FormCreator<TActions> classes
+    local exportFields = { "Names: " .. prefix .. "Names" }
+    for _, rootMod in ipairs(rootModules) do
+        local shortKey = rootMod.shortName:gsub("Creator$", "")
+        local actionType = actionClassByShortKey[shortKey] or "table"
+        exportFields[#exportFields + 1] = string.format("%s: FormCreator<%s>", rootMod.shortName, actionType)
+    end
+    out:write(string.format("---@type { %s }\n", table.concat(exportFields, ", ")))
+    out:write("return {\n")
+    out:write("    Names = {\n")
+    for idx, meta in ipairs(formsMeta) do
+        local comma = (idx < #formsMeta) and "," or ""
+        out:write(string.format("        %s = %q%s\n", meta.shortKey, meta.formName, comma))
+    end
+    out:write("    },\n")
+    for idx, rootMod in ipairs(rootModules) do
+        local comma = (idx < #rootModules) and "," or ""
+        out:write(string.format("    %s = %s%s\n", rootMod.shortName, rootMod.varName, comma))
+    end
+    out:write("}\n")
 
     out:close()
 
@@ -876,6 +998,7 @@ function FormBundler.packDir(dirPath, outputDir)
 end
 
 return FormBundler
+
 end)()
 
 local FormGenerator = (function()
@@ -902,15 +1025,15 @@ function FormGenerator.create(formBaseName, targetDir)
     end
 
     -- Clean name if the user accidentally passed "SettingsCreator" or "SettingsCreator.lua"
-    local cleanName = capitalize(formBaseName:gsub("%.lua$", ""):gsub("Creator$", ""))
-    local dir = (targetDir or "src/forms"):gsub("\\", "/"):gsub("/+$", "")
+    local cleanName    = capitalize(formBaseName:gsub("%.lua$", ""):gsub("Creator$", ""))
+    local dir          = (targetDir or "src/forms"):gsub("\\", "/"):gsub("/+$", "")
 
     local creatorClass = cleanName .. "Creator"
     local eventsClass  = cleanName .. "Events"
     local formVarName  = "frm" .. cleanName
 
-    local creatorPath = dir .. "/" .. creatorClass .. ".lua"
-    local eventsPath  = dir .. "/" .. eventsClass .. ".lua"
+    local creatorPath  = dir .. "/" .. creatorClass .. ".lua"
+    local eventsPath   = dir .. "/" .. eventsClass .. ".lua"
 
     -- Prevent overwriting existing files by accident
     local checkCreator = io.open(creatorPath, "r")
@@ -925,14 +1048,19 @@ function FormGenerator.create(formBaseName, targetDir)
         error(string.format("[FormGenerator] File already exists: '%s'. Aborting to prevent overwrite.", eventsPath), 2)
     end
 
-    os.execute('mkdir "' .. dir:gsub("/", "\\") .. '" 2>nul')
-    os.execute('mkdir -p "' .. dir .. '" 2>/dev/null')
+    local isWindows = package.config:sub(1, 1) == "\\"
+    if isWindows then
+        os.execute('mkdir "' .. dir:gsub("/", "\\") .. '" 2>nul')
+    else
+        os.execute('mkdir -p "' .. dir .. '" 2>/dev/null')
+    end
 
     -- 1. Generate <Name>Creator.lua
     local creatorTemplate = string.format([[
 local LEF = require("lua-engine-form")
 local %s = require("%s")
 
+---@class %s : FormCreator
 local %s = setmetatable({}, { __index = LEF.FormCreator })
 %s.__index = %s
 
@@ -969,6 +1097,7 @@ return %s
 ]],
         eventsClass, eventsClass,
         creatorClass,
+        creatorClass,
         creatorClass, creatorClass,
         creatorClass,
         creatorClass,
@@ -990,7 +1119,7 @@ local LEF = require("lua-engine-form")
 
 local %s = {}
 
---- Lifecycle hook invoked automatically by FormFactory:start() before the main form is shown.
+--- Lifecycle hook invoked automatically during Creator:init() right after the form is built and defaults are applied.
 ---@param fm FormManager
 function %s:onReady(fm)
     -- Initialization logic here
@@ -1017,6 +1146,7 @@ return %s
 end
 
 return FormGenerator
+
 end)()
 
 ---@class LuaEngineForm

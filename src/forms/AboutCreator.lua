@@ -1,12 +1,19 @@
 local LEF = require("lua-engine-form")
 local AboutEvents = require("AboutEvents")
 
+---@class AboutCreator : FormCreator
 local AboutCreator = setmetatable({}, { __index = LEF.FormCreator })
 AboutCreator.__index = AboutCreator
 
 function AboutCreator:config()
     return {
         parent = "frmJsonViewer"
+    }
+end
+
+function AboutCreator:defaults()
+    return {
+        -- Component default properties (e.g., lblStatus = { Caption = "Ready" })
     }
 end
 
@@ -18,7 +25,6 @@ function AboutCreator:build()
     frmAbout.Height = 260
     frmAbout.Position = poScreenCenter
 
-    -- Logo generado por código (Panel + Símbolo JSON)
     ---@diagnostic disable-next-line: undefined-global
     local pnlLogo = createPanel(frmAbout)
     pnlLogo.Name = "pnlLogo"
@@ -34,7 +40,6 @@ function AboutCreator:build()
     pnlLogo.Font.Style = "[fsBold]"
     pnlLogo.Caption = "{ }"
 
-    -- Título de la aplicación
     ---@diagnostic disable-next-line: undefined-global
     local lblTitle = createLabel(frmAbout)
     lblTitle.Name = "lblTitle"
@@ -45,7 +50,6 @@ function AboutCreator:build()
     lblTitle.Font.Size = 13
     lblTitle.Font.Style = "[fsBold]"
 
-    -- Subtítulo / Framework usado
     ---@diagnostic disable-next-line: undefined-global
     local lblFramework = createLabel(frmAbout)
     lblFramework.Name = "lblFramework"
@@ -55,7 +59,6 @@ function AboutCreator:build()
     lblFramework.Caption = "Built with lua-engine-form\nDeclarative UI Framework for Cheat Engine"
     lblFramework.Font.Size = 9
 
-    -- Etiqueta GitHub
     ---@diagnostic disable-next-line: undefined-global
     local lblRepoTitle = createLabel(frmAbout)
     lblRepoTitle.Name = "lblRepoTitle"
@@ -65,7 +68,6 @@ function AboutCreator:build()
     lblRepoTitle.Caption = "GitHub Repository:"
     lblRepoTitle.Font.Style = "[fsBold]"
 
-    -- Enlace clicable de GitHub
     ---@diagnostic disable-next-line: undefined-global
     local lblGithubUrl = createLabel(frmAbout)
     lblGithubUrl.Name = "lblGithubUrl"
@@ -77,7 +79,6 @@ function AboutCreator:build()
     lblGithubUrl.Font.Style = "[fsUnderline]"
     lblGithubUrl.Cursor = crHandPoint
 
-    -- Botón cerrar
     ---@diagnostic disable-next-line: undefined-global
     local btnClose = createButton(frmAbout)
     btnClose.Name = "btnClose"

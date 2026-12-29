@@ -1,3 +1,9 @@
+# External Lazarus bridge and local environment files
+/shim/
+.luarc.json
+lua53.dll
+LuaRunner.exe
+
 # Local editor / LuaLS config
 .luarc.json
 .vscode/

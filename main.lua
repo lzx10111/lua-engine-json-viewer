@@ -1,27 +1,7 @@
-package.loaded["lua-engine-form"] = nil
-package.loaded["forms_bundle"] = nil
-
-table.insert(package.searchers, 1, function(moduleName)
-    local shortName = moduleName:match("([^%.\\/]+)$") or moduleName
-    local file = findTableFile(moduleName)
-        or findTableFile(moduleName .. ".lua")
-        or findTableFile(shortName)
-        or findTableFile(shortName .. ".lua")
-
-    if file then
-        local stream = file.Stream
-        stream.Position = 0
-        ---@diagnostic disable-next-line: undefined-global
-        local code = readStringLocal(stream.Memory, stream.Size)
-        assert(code and #code > 0, "[TableFile Loader] Empty file: " .. shortName)
-        return assert(load(code, "@" .. shortName .. ".lua"))
-    end
-    return "\n\tno TableFile '" .. moduleName .. ".lua'"
-end)
-
+package.path = "./src/lib/?.lua;./src/lib/?/init.lua;./dist/?.lua;./dist/?/init.lua;" .. package.path
 
 local LEF = require("lua-engine-form")
-local Forms = require("forms_bundle")
+local Forms = require("lua-engine-json-viewer")
 local testJson = [=[
 {
   "game": "CyberMod CE",
@@ -63,13 +43,10 @@ local testJson = [=[
 
 LEF.FormFactory:clear()
 
-Forms.JsonViewerCreator:init()
+local JsonViewerFM = Forms.JsonViewerCreator:init()
 Forms.AboutCreator:init()
 
 LEF.FormFactory:start()
-local fm = LEF.FormFactory:getByName("frmJsonViewer")
 
-if fm then
-    ---@diagnostic disable-next-line: undefined-field
-    fm:loadJsonString(testJson)
-end
+-- JsonViewerFM.actions:loadJson(testJson)
+JsonViewerFM.actions:loadJsonFromFile("data/2026-12-27_20-09-10_France_vs_Germany_pes6-match-statistics.json")
