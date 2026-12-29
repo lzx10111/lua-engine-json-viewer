@@ -10,5 +10,4 @@ Forms.AboutCreator:init()
 
 LEF.FormFactory:start()
 
--- JsonViewerFM.actions:loadJson(testJson)
 JsonViewerFM.actions:loadJsonFromFile("data/2026-12-27_20-09-10_France_vs_Germany_pes6-match-statistics.json")
